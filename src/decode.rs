@@ -1219,7 +1219,9 @@ fn decode_bytewise_tag(input: &[u8]) -> IResult<&[u8], u64> {
     let (input, byte) = take(1usize)(input)?;
     match byte[0] & 0b0011_1111 {
         len if len < 63 => Ok((input, len.into())),
-        _ => unimplemented!(),
+        _ => Err(nom::Err::Error(DecodeError::ParserError(
+            "Long-form COER tags are not supported".into(),
+        ))),
     }
 }
 
@@ -3145,6 +3147,15 @@ mod tests {
         let oer_input = &[3, 6, 0x80, 0x40];
         let (_, decoded) = decode_bytewise_bitstring(None, None, true, oer_input).unwrap();
         assert_eq!(ref_val, decoded);
+    }
+
+    #[test]
+    fn rejects_long_form_tag_without_panicking() {
+        let input = [0x12, 0, 1, 1, 3, 0xbf];
+        assert!(matches!(
+            Packet::decode(input.as_slice()),
+            Err(DecodeError::ParserError(_))
+        ));
     }
 
     #[test]
