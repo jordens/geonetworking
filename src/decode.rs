@@ -1113,7 +1113,9 @@ fn decode_bytewise_sequence_preamble(
     presence_bits: usize,
     input: &[u8],
 ) -> IResult<&[u8], (bool, Vec<bool>)> {
-    let (input, preamble) = take(util::bitstring_buffer_size(presence_bits))(input)?;
+    let (input, preamble) = take(util::bitstring_buffer_size(
+        presence_bits + usize::from(has_extension),
+    ))(input)?;
 
     let (ext, bitmap) = if has_extension {
         let extension = (preamble[0] & 0b1000_0000) > 0;
@@ -1160,16 +1162,28 @@ fn decode_bytewise_bitstring(
             // length includes second (unused_bits) byte and subsequent bytes
             let (input, length) = decode_bytewise_length(input)?;
 
-            // Note: using integer encoding is not 100% correct, but leads to same result in this case
+            let Some(octets) = length.checked_sub(1) else {
+                return Err(nom::Err::Error(DecodeError::ParserError(
+                    "BIT STRING length omits unused-bit count".into(),
+                )));
+            };
             let (input, unused_bits) =
                 decode_bytewise_integer::<usize>(Some(0), Some(8), false, input)?;
-            if unused_bits > 7 {
+            if unused_bits > 7 || (octets == 0 && unused_bits != 0) {
                 return Err(nom::Err::Error(DecodeError::ParserError(
-                    alloc::format!("Extension addition presence bitmap contains invalid unused bits indication: {unused_bits}"),
-            )));
+                    "BIT STRING contains invalid unused-bit count".into(),
+                )));
             }
 
-            let (input, bytes) = take(length - 1)(input)?;
+            let (input, bytes) = take(octets)(input)?;
+            let Some(len) = octets
+                .checked_mul(8)
+                .and_then(|bits| bits.checked_sub(unused_bits))
+            else {
+                return Err(nom::Err::Error(DecodeError::ParserError(
+                    "BIT STRING length overflow".into(),
+                )));
+            };
 
             let mut bitstring = vec![];
             for byte in bytes {
@@ -1178,10 +1192,7 @@ fn decode_bytewise_bitstring(
                 }
             }
 
-            // remove padding bits
-            (0..unused_bits).for_each(|_| {
-                bitstring.pop();
-            });
+            bitstring.truncate(len);
 
             Ok((input, bitstring))
         }
@@ -3150,6 +3161,29 @@ mod tests {
     }
 
     #[test]
+    fn bitstring_length_and_padding_are_bounded() {
+        for input in [&[0][..], &[1, 1], &[2, 8, 0], &[3, 0, 0]] {
+            assert!(decode_bytewise_bitstring(None, None, false, input).is_err());
+        }
+        let (remaining, empty) = decode_bytewise_bitstring(None, None, false, &[1, 0, 42]).unwrap();
+        assert_eq!(remaining, &[42]);
+        assert_eq!(empty.len(), 0);
+
+        let (remaining, bits) =
+            decode_bytewise_bitstring(None, None, false, &[2, 7, 0x80, 42]).unwrap();
+        assert_eq!(remaining, &[42]);
+        assert_eq!(bits, [true]);
+        assert!(ieee1609dot2::BitString::<9>::decode_bytewise(&[0x80]).is_err());
+        let (remaining, bits) =
+            ieee1609dot2::BitString::<9>::decode_bytewise(&[0x80, 0x80, 42]).unwrap();
+        assert_eq!(remaining, &[42]);
+        assert_eq!(
+            bits.0,
+            [true, false, false, false, false, false, false, false, true]
+        );
+    }
+
+    #[test]
     fn rejects_long_form_tag_without_panicking() {
         let input = [0x12, 0, 1, 1, 3, 0xbf];
         assert!(matches!(
@@ -3178,6 +3212,32 @@ mod tests {
                 assert_eq!(position.speed.value(), speed);
             }
         }
+    }
+
+    #[test]
+    fn sequence_presence_crosses_octets_after_extension_bit() {
+        let (remaining, (extended, bits)) =
+            decode_bytewise_sequence_preamble(true, 8, &[0xc1, 0x80, 0x55]).unwrap();
+        assert!(extended);
+        assert_eq!(remaining, &[0x55]);
+        assert_eq!(bits, [true, false, false, false, false, false, true, true]);
+        assert!(decode_bytewise_sequence_preamble(true, 8, &[0xc1]).is_err());
+    }
+
+    #[test]
+    fn sequence_extension_without_optional_fields_consumes_one_octet() {
+        let (remaining, (extended, _)) =
+            decode_bytewise_sequence_preamble(true, 0, &[0x80, 0x55]).unwrap();
+        assert!(extended);
+        assert_eq!(remaining, &[0x55]);
+        assert!(decode_bytewise_sequence_preamble(true, 0, &[]).is_err());
+        let (remaining, (extended, bits)) =
+            decode_bytewise_sequence_preamble(false, 3, &[0xa0, 0x55]).unwrap();
+        assert!(!extended);
+        assert_eq!(remaining, &[0x55]);
+        assert!(bits[0]);
+        assert!(!bits[1]);
+        assert!(bits[2]);
     }
 
     #[test]
